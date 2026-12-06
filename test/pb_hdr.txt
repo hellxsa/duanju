@@ -1,0 +1,29 @@
+HTTP/1.1 200 Connection established
+
+HTTP/1.1 200 OK
+Date: Mon, 23 Nov 2026 01:56:37 GMT
+Content-Type: application/json; charset=utf-8
+Transfer-Encoding: chunked
+Connection: keep-alive
+server: cloudflare
+access-control-allow-headers: Origin, Content-Type, Authorization, X-Requested-With
+access-control-allow-methods: GET, POST, PUT, PATCH, DELETE, OPTIONS
+access-control-allow-origin: *
+access-control-max-age: 86400
+cache-control: private, no-store
+cdn-cache-control: no-store
+content-security-policy: frame-ancestors 'self'
+content-security-policy-report-only: script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
+permissions-policy: camera=(), microphone=(), geolocation=()
+referrer-policy: strict-origin-when-cross-origin
+strict-transport-security: max-age=31536000; includeSubDomains
+x-content-type-options: nosniff
+x-frame-options: SAMEORIGIN
+x-xss-protection: 1; mode=block
+Nel: {"report_to":"cf-nel","success_fraction":0.0,"max_age":604800}
+cf-cache-status: DYNAMIC
+vary: accept-encoding
+Report-To: {"group":"cf-nel","max_age":604800,"endpoints":[{"url":"https://a.nel.cloudflare.com/report/v4?s=FG%2FS65ba%2B3%2F8UXfLWAAEtv%2B4WQ1NV4oP79mredhhirs7ABoqL2GegSDoC3TyjS04XaAh6F%2FRlD8RgZ09V3guefp%2BN2O7uiV%2BmpHp2mjNZ2R4Iv32vqh4wjbVuyCYOfSWMA%3D%3D"}]}
+CF-RAY: a5ec8ef3a8395f11-PHX
+alt-svc: h3=":443"; ma=86400
+

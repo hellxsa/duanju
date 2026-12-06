@@ -1,0 +1,117 @@
+// 首屏和 AMD 入口共用一份配置、Worker 与缓存。图片协议沿用 DX162 动态 key/IV 链路。
+;(function (window, document) {
+  'use strict'
+
+  function configure(cdn, version, options) {
+    const lib = window.CryptoImage
+    if (!lib || !window.CryptoImageRules) return null
+    cdn = cdn || {}
+    const rules = window.CryptoImageRules
+    let webp = rules.normalizeWebp(cdn.webp)
+    const suffix = version ? '?v=' + encodeURIComponent(version) : ''
+    const configured = value => typeof value === 'string' && value.trim() !== ''
+    let headers = null
+    if (cdn.imgEnabled && configured(cdn.imgAuthKey) && configured(cdn.imgAuthValue) && configured(cdn.app)) {
+      headers = { [cdn.imgAuthKey]: cdn.imgAuthValue, 'x-cdn-app': cdn.app }
+    }
+    options = options || {}
+    // 相同首屏与 AMD 配置不会清空在途请求。任一协议、鉴权或选图规则变化则开启新批次。
+    const identity = JSON.stringify([cdn.imgEncKey || '', cdn.imgEncIV || '', headers, webp])
+    if (window.__cryptoImageConfigured === lib && window.__cryptoImageConfigIdentity === identity) return lib
+    window.CryptoImageProtocol = {
+      decryptEnabled: true,
+      decryptKey: cdn.imgEncKey || '',
+      decryptIV: cdn.imgEncIV || ''
+    }
+    const refreshes = window.__cryptoImageRefreshes || (window.__cryptoImageRefreshes = new Map())
+    function nativeFetch() {
+      return window.EdgeSession && window.EdgeSession.nativeFetch
+        ? window.EdgeSession.nativeFetch
+        : (window.fetch ? window.fetch.bind(window) : null)
+    }
+    function signedImage(src) {
+      const edge = window.__cloudfrontCompat
+      if (!edge || !(edge.imageRefreshEnabled || edge.enabled) || !edge.imageOrigin || !nativeFetch()) return null
+      try {
+        const url = new URL(src, window.location.href)
+        if (url.origin !== new URL(edge.imageOrigin).origin) return null
+        const match = /^(\d+)-0-0-[a-f0-9]{32}$/.exec(url.searchParams.get('auth_key') || '')
+        return match ? { url: url.href, expires: Number(match[1]) } : null
+      } catch (_) { return null }
+    }
+    function refreshImage(src) {
+      // 失败也保留在文档级映射中，同一旧地址最多续签一次，首屏与懒加载共享。
+      if (refreshes.has(src)) return refreshes.get(src)
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      const timer = controller ? setTimeout(() => controller.abort(), 8000) : null
+      const pending = nativeFetch()('/api/edge/image', {
+        method: 'POST', credentials: 'omit', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: src }), signal: controller ? controller.signal : undefined
+      }).then(response => {
+        if (!response.ok) throw new Error('图片续签失败')
+        return response.json()
+      }).then(result => {
+        const data = result && result.status === 1 && result.data
+        if (!data || !signedImage(data.url)) throw new Error('图片续签响应无效')
+        const current = data.image_cdn_config || {}
+        headers = current.imgEnabled && configured(current.imgAuthKey) && configured(current.imgAuthValue) && configured(current.app)
+          ? { [current.imgAuthKey]: current.imgAuthValue, 'x-cdn-app': current.app } : null
+        webp = rules.normalizeWebp(current.webp)
+        return data.url
+      }).finally(() => { if (timer !== null) clearTimeout(timer) })
+      refreshes.set(src, pending)
+      return pending
+    }
+    async function fetchSource(src, load) {
+      const signed = signedImage(src)
+      if (!signed) return load(src)
+      let actual = src
+      let attempted = false
+      if (signed.expires <= Math.floor(Date.now() / 1000) + 300) {
+        attempted = true
+        try { actual = await refreshImage(src) } catch (_) {}
+      }
+      try { return await load(actual) } catch (error) {
+        if (attempted) throw error
+        return load(await refreshImage(src))
+      }
+    }
+    lib.configure({
+      configRevision: identity,
+      workerUrl: options.workerUrl || '/static/web/js/plugins/crypto-image-worker.js' + suffix,
+      cryptoLibUrl: options.cryptoLibUrl || '/static/web/js/lib/crypto.js' + suffix,
+      defaultLoading: options.defaultLoading || '/static/web/images/drama-loading.png' + suffix,
+      requestHeaders: src => (webp && String(src).indexOf(webp.base + '/') === 0 ? null : headers),
+      webpUrl: (src, el) => (el && el.hasAttribute('data-static') ? '' : rules.webpUrl(src, webp)),
+      fetchSource: fetchSource,
+      retryFallback: true,
+      // 解密图片和签名地址仅保存在内存中，避免旧 IndexedDB 持久缓存绕过新选图与协议。
+      useIndexedDB: false
+    })
+    window.__cryptoImageConfigured = lib
+    window.__cryptoImageConfigIdentity = identity
+    return lib
+  }
+
+  window.configureCryptoImage = configure
+  // SSR 是当前 HTML 的配置快照，优先于可能仍在浏览器缓存中的 /cdn-config.js。
+  window.__cryptoImageSSRConfig = null
+  window.__cryptoImageSSRLoader = null
+  const node = document.getElementById('crypto-image-config')
+  if (node) {
+    try {
+      const options = JSON.parse(node.textContent || '{}')
+      const object = value => value && typeof value === 'object' && !Array.isArray(value)
+      // 空字符串表示服务端明确撤销密钥，应保留该状态；结构或 JSON 损坏则交给 AMD 回退。
+      if (!object(options) || !object(options.cdn) ||
+          typeof options.cdn.imgEncKey !== 'string' || typeof options.cdn.imgEncIV !== 'string') {
+        throw new Error('首屏图片配置结构不完整')
+      }
+      window.__cryptoImageSSRConfig = options
+      window.__cryptoImageSSRLoader = configure(options.cdn, options.version || '', options)
+    } catch (error) {
+      console.warn('[crypto-image] 配置解析失败', error)
+    }
+  }
+})(window, document)

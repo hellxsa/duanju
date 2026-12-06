@@ -1,0 +1,126 @@
+/*
+ * 加密图选图规则（原图 URL -> WebP 候选 URL）的唯一实现，外加首屏 LCP 图的提前取数。
+ *
+ * 两处使用方必须共用这一份，否则首图预取的地址和加载器真正请求的地址会对不上
+ * （预取白下一份，首图还要再下一遍）：
+ *   - <head>：服务端内联本文件（模板函数 cryptoImageRulesJS），HTML 解析早期就按浏览器能力挑出首图地址发预取；
+ *   - plugins/crypto-image-setup.js：页面底部给 CryptoImage 配置 webpUrl。
+ * 文件会被原样内联进 <script>：不依赖任何库，不能出现闭合 script 标签的字面量。
+ */
+;(function (root) {
+  'use strict'
+  if (root.CryptoImageRules) return
+
+  // 与 plugins/crypto-image.js 的 WEBP_STORAGE_KEY / WEBP_PROBE 必须一致（scripts/tests 有断言）：
+  // <head> 先探测并写入结果，加载器直接读同一个缓存，两边对“支不支持 WebP”的判断才一致。
+  const WEBP_STORAGE_KEY = '__webp_support__'
+  const WEBP_PROBE = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA'
+
+  const configured = value => typeof value === 'string' && value.trim() !== ''
+
+  /** 开关关闭、字段缺失、base 或 hosts 不完整一律按关闭处理（返回 null）。 */
+  function normalizeWebp(w) {
+    if (!w || w.enabled !== true || !configured(w.base) || !Array.isArray(w.hosts)) return null
+    let base
+    try {
+      base = new URL(w.base)
+    } catch (_) {
+      return null
+    }
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') return null
+    const hosts = w.hosts.filter(configured).map(host => host.toLowerCase())
+    if (!hosts.length) return null
+    return { base: w.base.replace(/\/+$/, ''), hosts, origin: base.origin }
+  }
+
+  /**
+   * 原图 URL -> WebP 候选 URL（不满足条件返回 ''，沿用原图）。
+   * base + pathname + '.webp'：保留原扩展名、不带 query/hash；base 可能带路径前缀，必须字符串拼接，不能 new URL(pathname, base)。
+   * @param {string} src
+   * @param {{base: string, hosts: string[]}|null} webp normalizeWebp 的结果
+   */
+  function webpUrl(src, webp) {
+    if (!webp) return ''
+    let url
+    try {
+      url = new URL(src, root.document.baseURI)
+    } catch (_) {
+      return ''
+    }
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return ''
+    if (webp.hosts.indexOf(url.hostname.toLowerCase()) < 0) return ''
+    const path = url.pathname
+    if (!/\.(jpe?g|png|bmp)$/i.test(path)) return ''
+    // 本站 /upload/ 与采集图的 /upload_01/ 是不同前缀，只排除前者。
+    if (path.indexOf('/static/') === 0) return ''
+    if (url.origin === root.location.origin && path.indexOf('/upload/') === 0) return ''
+    return webp.base + path + '.webp'
+  }
+
+  function readWebpFlag() {
+    try {
+      return root.localStorage.getItem(WEBP_STORAGE_KEY)
+    } catch (_) {
+      return null
+    }
+  }
+
+  /** 与 crypto-image.js 的 detect_webp 同一探测方式、同一缓存键。 */
+  function detectWebp(done) {
+    const cached = readWebpFlag()
+    if (cached === '1' || cached === '0') return done(cached === '1')
+    const img = new root.Image()
+    const finish = supported => {
+      img.onload = img.onerror = null
+      try {
+        root.localStorage.setItem(WEBP_STORAGE_KEY, supported ? '1' : '0')
+      } catch (_) {}
+      done(supported)
+    }
+    img.onload = () => finish(img.width > 0 && img.height > 0)
+    img.onerror = () => finish(false)
+    img.src = WEBP_PROBE
+  }
+
+  function addLink(rel, href, extra) {
+    const doc = root.document
+    const link = doc.createElement('link')
+    link.rel = rel
+    link.href = href
+    // 与 worker 的 CORS fetch（credentials 默认 same-origin，跨域即不带凭据）一致，连接和缓存才能复用。
+    link.crossOrigin = 'anonymous'
+    if (extra) extra(link)
+    ;(doc.head || doc.documentElement).appendChild(link)
+  }
+
+  // 必须是 as="fetch"：CDN 上是密文，由 crypto-worker fetch 回来解密；as="image" 会按图片解码失败，且缓存键对不上。
+  function preloadFetch(href) {
+    addLink('preload', href, link => {
+      link.as = 'fetch'
+      link.setAttribute('fetchpriority', 'high')
+    })
+  }
+
+  /**
+   * 首屏 LCP 图提前取数：按加载器同一套规则（WebP 开关 + 浏览器能力 + 来源白名单 + 路径过滤）
+   * 只预取加载器稍后真正会请求的那个地址。
+   * - 无 WebP 候选：预取原图（与改造前一致）；
+   * - 有候选：先对候选域名预连接，浏览器支持 WebP 预取候选，否则预取原图。
+   *   首次访问没有缓存的检测结果时现场探测（解码 1x1 data URI，毫秒级），避免下载用不上的那份。
+   * @param {string} src 后端给出的原图签名地址
+   * @param {object} [webpConfig] 页面下发的 cdn.webp
+   */
+  function preloadLcp(src, webpConfig) {
+    if (!configured(src)) return
+    // crypto-image-setup.js starts decrypting this right after configuring the loader (see there).
+    api.lcp = src
+    const webp = normalizeWebp(webpConfig)
+    const candidate = webpUrl(src, webp)
+    if (!candidate) return preloadFetch(src)
+    addLink('preconnect', webp.origin)
+    detectWebp(supported => preloadFetch(supported ? candidate : src))
+  }
+
+  const api = { WEBP_STORAGE_KEY, WEBP_PROBE, normalizeWebp, webpUrl, preloadLcp, lcp: '' }
+  root.CryptoImageRules = api
+})(typeof self !== 'undefined' ? self : this)

@@ -1,0 +1,1023 @@
+/**
+ * Encrypted image lazyload (no dependencies).
+ * WebP supported -> decrypt `data-src`; otherwise -> decrypt `data-fallback-src`.
+ * Exposes global `window.CryptoImage` (plain <script>) or CommonJS `module.exports`.
+ * No AMD branch on purpose: an anonymous define() loaded via <script> on a RequireJS page
+ * throws "Mismatched anonymous define()".
+ */
+;(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory(root)
+  } else {
+    root.CryptoImage = root.CryptoImage || factory(root)
+  }
+})(typeof self !== 'undefined' ? self : this, function (root) {
+  const ATTR_SRC = 'data-src'
+  const ATTR_FALLBACK = 'data-fallback-src'
+
+  const config = {
+    workerUrl: '/static/web/js/plugins/crypto-image-worker.js',
+    // Existing project: URL of the project's own CryptoJS. New project: '' -> crypto-js.min.js next to the worker.
+    cryptoLibUrl: '',
+    // Placeholder path is provided by the backend (configure() or <img src>); no built-in default.
+    defaultLoading: '',
+    // Extra image request headers (e.g. CDN auth): object, or (src) => object per request.
+    requestHeaders: null,
+    // (el, attr) => void. Runs before an element is queued, e.g. to fill data-src / data-fallback-src
+    // for client-rendered markup the backend template could not rewrite.
+    prepareSource: null,
+    // (src, el|null) => string. Backend only outputs the original address: return its WebP address,
+    // or '' when that image has no WebP version. The original then becomes the fallback.
+    webpUrl: null,
+    // (src, load) => Promise<result>. Wraps every decrypt request, e.g. re-sign an expired URL and
+    // call load(newUrl). Default: load(src).
+    fetchSource: null,
+    // WebP supported but the WebP address fails (request / decrypt / decode): try the fallback once.
+    // Off by default (strict: one fixed choice per browser).
+    retryFallback: false,
+    // Allow `data-cache="1"` to persist decrypted blobs in IndexedDB.
+    useIndexedDB: true,
+    // Total budget (ms) before a fallback starts: queueing, fetch/body, decryption and decode included.
+    // The worker also uses this as its network deadline; the fallback never waits for workerReplyGrace.
+    candidateTimeout: 3000,
+    // Same for the last address (the original, or the only one): generous, weak networks still need to finish.
+    requestTimeout: 30000,
+    // Extra time the main thread waits for the worker's reply beyond the network deadline (start-up, decrypt,
+    // messaging). Silent past that -> the worker is considered hung and gets rebuilt.
+    workerReplyGrace: 5000,
+    // Worker rebuilds per fault cycle (crash / hang). Any reply from the worker starts a new cycle.
+    maxWorkerRestarts: 2,
+    // Byte budget for decrypted images. Beyond it, least recently used images that are no longer on the page
+    // are dropped and their object URLs revoked; images still displayed are never revoked.
+    cacheBytes: 32 * 1024 * 1024
+  }
+
+  // A fresh object URL may not have reached the DOM yet (manual decrypto_image callers): never revoke it this early.
+  const RECENT_MS = 10000
+  // A failed address is not retried for this long (avoids hammering a broken image on every rescan).
+  const FAIL_TTL_MS = 5 * 60 * 1000
+  const CANDIDATE_RETRY_MS = 60000
+  const CANDIDATE_COOLDOWN_MAX = 500
+
+  const WEBP_STORAGE_KEY = '__webp_support__'
+  const WEBP_PROBE_TIMEOUT = 1000
+  /* 1x1 lossy WebP. Decode-based probe: canvas.toDataURL('image/webp') gives false negatives on Safari. */
+  const WEBP_PROBE = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA'
+
+  const CACHE = new Map()
+  // Slow candidates are bypassed briefly, without delaying other URLs or persisting signed addresses.
+  const CANDIDATE_COOLDOWN = new Map()
+  const REQUEST_PRIORITIES = new Map()
+  let credential_epoch = 0
+  let active_credentials = ''
+
+  function image_decryption_config() {
+    // 图片协议由 DX162 当前服务端配置注入，轮换后不得复用旧结果。
+    const current = root.CryptoImageProtocol || {}
+    const valid = value => {
+      if (typeof value !== 'string' || !value.trim() || /^(CHANGE_ME|REPLACE_WITH_|YOUR_)/i.test(value.trim()) || /^<.*>$/.test(value.trim())) return false
+      try {
+        return unescape(encodeURIComponent(value)).length === 16
+      } catch (_) {
+        return false
+      }
+    }
+    const enabled = current.decryptEnabled === true && valid(current.decryptKey) && valid(current.decryptIV)
+    const identity = JSON.stringify([enabled ? current.decryptKey : '', enabled ? current.decryptIV : '', config.configRevision || ''])
+    if (identity !== active_credentials) {
+      active_credentials = identity
+      credential_epoch++
+      // Do not reuse an old protocol's result, including an in-flight promise or failure.
+      const replaced = new Error('图片解密凭据已替换')
+      CACHE.forEach((entry, src) => {
+        if (entry.status === 2 && entry.file) revoke(entry.url, src)
+        if (entry.status === 1 && entry.request) {
+          entry.request.cancelled = true
+          entry.request.error = replaced
+          entry.request.reject(replaced)
+        }
+      })
+      // 旧 Worker 的迟到回包必须失效，不能占用宽限计时器或覆盖新协议缓存。
+      crypto_map.forEach((entry, key) => {
+        settle(key)
+        entry.reject(replaced)
+      })
+      CACHE.clear()
+      CANDIDATE_COOLDOWN.clear()
+      cached_bytes = 0
+      if (trim_timer) clearTimeout(trim_timer)
+      trim_timer = null
+    }
+    if (!enabled) throw new Error('图片解密凭据未配置或非法')
+    return { decryptEnabled: true, decryptKey: current.decryptKey, decryptIV: current.decryptIV }
+  }
+
+  function credentials_at_epoch(epoch) {
+    const credentials = image_decryption_config()
+    if (epoch !== credential_epoch) throw new Error('图片解密凭据已替换')
+    return credentials
+  }
+  const DB = {
+    name: 'IMAGE_DB',
+    version: 1
+  }
+
+  let db
+  let status = 0
+  let connect_resolves = []
+
+  function configure(options) {
+    Object.keys(options || {}).forEach(name => {
+      if (options[name] !== undefined) config[name] = options[name]
+    })
+    // 主线程协议与配置批次同步失效；缺少密钥由取图入口统一拒绝。
+    try { image_decryption_config() } catch (_) {}
+  }
+
+  /*
+   * ---------------- WebP detection (persisted in localStorage) ----------------
+   * A stale '0' after a browser upgrade only means the fallback (jpg/png) keeps being used, which still works.
+   */
+
+  let webp_promise = null
+
+  function read_webp_flag() {
+    try {
+      return window.localStorage.getItem(WEBP_STORAGE_KEY)
+    } catch (e) {
+      return null
+    }
+  }
+
+  function write_webp_flag(supported) {
+    try {
+      window.localStorage.setItem(WEBP_STORAGE_KEY, supported ? '1' : '0')
+    } catch (e) {
+      // localStorage may be unavailable (private mode / disabled / quota); detection still works per page.
+    }
+  }
+
+  function detect_webp() {
+    if (webp_promise) return webp_promise
+
+    const cached = read_webp_flag()
+    if (cached === '1' || cached === '0') {
+      webp_promise = Promise.resolve(cached === '1')
+      return webp_promise
+    }
+
+    webp_promise = new Promise(resolve => {
+      const img = new Image()
+      let finished = false
+      let timer
+      const done = (supported, persist = true) => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        img.onload = img.onerror = null
+        // A stalled probe is not proof of unsupported WebP: retry detection on the next page visit.
+        if (persist) write_webp_flag(supported)
+        resolve(supported)
+      }
+      timer = setTimeout(() => done(false, false), WEBP_PROBE_TIMEOUT)
+      img.onload = () => done(img.width > 0 && img.height > 0)
+      img.onerror = () => done(false)
+      img.src = WEBP_PROBE
+    })
+    return webp_promise
+  }
+
+  if (typeof window !== 'undefined') detect_webp()
+
+  function webp_url_of(src, el) {
+    if (typeof config.webpUrl !== 'function') return ''
+    try {
+      const webp = config.webpUrl(src, el || null)
+      return typeof webp === 'string' && webp !== src ? webp : ''
+    } catch (e) {
+      console.warn('[lazyload] webpUrl failed', e)
+      return ''
+    }
+  }
+
+  /**
+   * Addresses to try, in order.
+   * - Paired (WebP + fallback): WebP supported -> [webp] (+ [fallback] with retryFallback), otherwise [fallback].
+   * - Unpaired (no WebP version, e.g. gif / custom attr): [src].
+   */
+  function resolve_candidates(src, fallback, el) {
+    if (!fallback && src) {
+      const webp = webp_url_of(src, el)
+      if (webp) {
+        fallback = src
+        src = webp
+      }
+    }
+    if (!fallback) return Promise.resolve(src ? [src] : [])
+    if (!src) return Promise.resolve([fallback])
+    return detect_webp().then(supported => {
+      if (!supported) return [fallback]
+      return config.retryFallback ? [src, fallback] : [src]
+    })
+  }
+
+  function element_candidates(el, attr = ATTR_SRC) {
+    const src = el.getAttribute(attr) || ''
+    const fallback = attr === ATTR_SRC ? el.getAttribute(ATTR_FALLBACK) || '' : ''
+    return resolve_candidates(src, fallback, el).then(candidates => {
+      const priority = el.getAttribute('fetchpriority')
+      if (priority) candidates.forEach(src => REQUEST_PRIORITIES.set(src, priority))
+      return candidates
+    })
+  }
+
+  /* ---------------- Worker bridge ---------------- */
+
+  let crypto_worker = null
+  // key -> { resolve, reject, worker, timer }
+  const crypto_map = new Map()
+  let request_seq = 0
+
+  // Set once the worker cannot be created or keeps failing: every later request fails fast (placeholder).
+  let worker_error = null
+  let worker_restarts = 0
+
+  /** Timeouts / worker faults: the address itself may be fine, so the failure must not be cached. */
+  function transient(error) {
+    error.transient = true
+    return error
+  }
+
+  function settle(key) {
+    const entry = crypto_map.get(key)
+    if (!entry) return null
+    crypto_map.delete(key)
+    clearTimeout(entry.timer)
+    return entry
+  }
+
+  /**
+   * Drop a crashed / hung worker: its pending requests fail now (their fallbacks go to a fresh worker) instead of
+   * waiting forever, and the next request builds a new one, at most maxWorkerRestarts times per fault cycle.
+   */
+  function retire_worker(worker, reason) {
+    if (worker !== crypto_worker) return
+    crypto_worker = null
+    try {
+      worker.terminate()
+    } catch (e) {}
+    const doomed = []
+    crypto_map.forEach((entry, key) => entry.worker === worker && doomed.push(key))
+    doomed.forEach(key => settle(key).reject(transient(new Error(`${key}: ${reason}`))))
+    if (++worker_restarts > config.maxWorkerRestarts) {
+      worker_error = new Error(`[lazyload] ${reason}, gave up after ${config.maxWorkerRestarts} restarts`)
+    }
+  }
+
+  function get_worker() {
+    if (crypto_worker) return crypto_worker
+    if (worker_error) throw worker_error
+
+    let worker_url = config.workerUrl
+    if (config.cryptoLibUrl) {
+      const sep = worker_url.indexOf('?') >= 0 ? '&' : '?'
+      worker_url += `${sep}crypto=${encodeURIComponent(config.cryptoLibUrl)}`
+    }
+    let worker
+    try {
+      worker = new Worker(worker_url)
+    } catch (e) {
+      worker_error = e
+      throw e
+    }
+    crypto_worker = worker
+
+    worker.addEventListener('message', e => {
+      const { result, key, error } = e.data || {}
+      // Any reply proves the worker is alive: a later fault starts a new restart budget.
+      if (worker === crypto_worker) worker_restarts = 0
+
+      // Late reply of a request that already timed out / was retired: nothing waits for it.
+      const entry = settle(key)
+      if (!entry) return
+
+      const file = result && (result.file || result.blob)
+      if (error) {
+        console.error(`[lazyload] decrypt worker failed: ${key}`, error)
+        const err = new Error(error)
+        entry.reject(e.data.transient ? transient(err) : err)
+      } else if (file) {
+        entry.resolve({ file })
+      } else if (result && result.url) {
+        entry.resolve({ url: result.url })
+      } else {
+        entry.reject(new Error(`${key}: empty decrypt result`))
+      }
+    })
+
+    // Worker script failed to load / crashed. An HTTP error is a normal error reply and never gets here.
+    worker.addEventListener('error', e => {
+      console.error('[lazyload] crypto worker error', e && e.message)
+      retire_worker(worker, 'crypto worker error')
+    })
+
+    return worker
+  }
+
+  function get_request_headers(src) {
+    try {
+      const headers =
+        typeof config.requestHeaders === 'function' ? config.requestHeaders(src) : config.requestHeaders
+      return headers && typeof headers === 'object' ? headers : null
+    } catch (e) {
+      console.warn('[lazyload] requestHeaders failed', e)
+      return null
+    }
+  }
+
+  /**
+   * @param {string} src
+   * @param {number} timeout network deadline in ms, enforced by the worker (aborts fetch + body read)
+   * @returns {Promise<{file: Blob}|{url: string}>}
+   */
+  function fetch_from_worker(src, timeout, epoch, request) {
+    return new Promise((resolve, reject) => {
+      if (request && request.cancelled) {
+        reject(request.error)
+        return
+      }
+      let worker, credentials
+      try {
+        credentials = credentials_at_epoch(epoch)
+        worker = get_worker()
+      } catch (e) {
+        // Worker unsupported / blocked / given up: fail this image (placeholder) instead of breaking the page.
+        reject(e)
+        return
+      }
+      // Unique key per request: concurrent requests for the same src must not overwrite each other.
+      const key = `${src}#${++request_seq}`
+      const entry = { resolve, reject, worker, request, timer: 0 }
+      entry.timer = setTimeout(() => {
+        if (!settle(key)) return
+        reject(transient(new Error(`${src}: crypto worker did not reply in time`)))
+        // The worker gives up on its own fetch at `timeout`; still silent after the grace period -> hung.
+        retire_worker(worker, 'crypto worker unresponsive')
+      }, timeout + config.workerReplyGrace)
+      crypto_map.set(key, entry)
+      try {
+        // Protocol fields are local Worker input only, never HTTP headers or query parameters.
+        worker.postMessage({ type: 'image', data: src, key, priority: REQUEST_PRIORITIES.get(src),
+          headers: get_request_headers(src), timeout, ...credentials })
+      } catch (e) {
+        settle(key)
+        reject(e)
+      }
+    })
+  }
+
+  function load_source(src, timeout, epoch, request) {
+    const load = url => fetch_from_worker(url, timeout, epoch, request)
+    if (typeof config.fetchSource !== 'function') return load(src)
+    return Promise.resolve().then(() => config.fetchSource(src, load))
+  }
+
+  /* ---------------- IndexedDB cache ---------------- */
+
+  function init_db() {
+    return new Promise((resolve, reject) => {
+      if (db) {
+        resolve(db)
+      } else if (status === 0) {
+        if (!window.indexedDB) {
+          reject(new Error('indexedDB unsupported'))
+          return
+        }
+        status = 1
+        const request = window.indexedDB.open(DB.name, DB.version)
+
+        request.onerror = err => {
+          status = 0
+          connect_resolves.forEach(r => r.reject(err))
+          connect_resolves = []
+          reject(err)
+        }
+        request.onsuccess = function (res) {
+          status = 2
+          db = db || res.target.result
+          connect_resolves.forEach(r => r.resolve(db))
+          connect_resolves = []
+          resolve(db)
+        }
+        request.onupgradeneeded = function (res) {
+          const _db = res.target.result
+          if (!_db.objectStoreNames.contains(DB.name)) {
+            _db.createObjectStore(DB.name, {
+              keyPath: 'url',
+              unique: true
+            })
+          }
+        }
+      } else if (status === 1) {
+        connect_resolves.push({ resolve, reject })
+      } else {
+        resolve(db)
+      }
+    })
+  }
+
+  function get_data_from_index_db(key) {
+    return init_db().then(
+      () =>
+        new Promise((resolve, reject) => {
+          const store = db.transaction([DB.name]).objectStore(DB.name)
+          const request = store.get(key)
+          request.onsuccess = event => resolve(event.target.result)
+          request.onerror = reject
+        })
+    )
+  }
+
+  function save_data_to_index_db(key, blob) {
+    return init_db().then(
+      () =>
+        new Promise((resolve, reject) => {
+          const store = db.transaction([DB.name], 'readwrite').objectStore(DB.name)
+          // Use put so repeated loads won't throw on `unique: true`.
+          const request = store.put({ url: key, blob })
+          request.onsuccess = resolve
+          request.onerror = reject
+        })
+    )
+  }
+
+  /* ---------------- Decrypt + cache ---------------- */
+
+  /*
+   * CACHE: address -> { status: 1, promise }                  in flight (concurrent callers share it)
+   *                 | { status: 2, url, file, size, at }     decrypted; the object URL is created and revoked here
+   *                 | { status: 0, error, until }            failed, not retried until `until`
+   * The worker keeps no results of its own, so this is the only long-lived copy of decrypted images.
+   * Map order doubles as LRU order: hits move to the end.
+   */
+  let cached_bytes = 0
+  let trim_timer = null
+  // Revoked object URL -> its address: an <img> that returns to the page with a revoked URL can reload.
+  const REVOKED = new Map()
+  const REVOKED_MAX = 500
+
+  const now = () => Date.now()
+
+  function remember(img_src, result) {
+    const prev = CACHE.get(img_src)
+    // Two paths raced for the same address (IndexedDB + network): keep the URL that may already be on screen.
+    if (prev && prev.status === 2) return prev
+    const file = result.file || null
+    const entry = {
+      status: 2,
+      url: file ? URL.createObjectURL(file) : result.url,
+      file,
+      size: file ? file.size : 0,
+      at: now()
+    }
+    CACHE.set(img_src, entry)
+    cached_bytes += entry.size
+    if (cached_bytes > config.cacheBytes) schedule_trim(0)
+    return entry
+  }
+
+  /** @returns {Promise<{url: string, file: Blob|null}>} */
+  function fetch_image(img_src, timeout, candidate) {
+    image_decryption_config()
+    const epoch = credential_epoch
+    const cache = CACHE.get(img_src)
+    if (cache && cache.status === 1) return cache.promise
+    if (cache && cache.status === 2) {
+      cache.at = now()
+      CACHE.delete(img_src)
+      CACHE.set(img_src, cache)
+      return Promise.resolve(cache)
+    }
+    if (cache && cache.status === 0) {
+      if (cache.until > now()) return Promise.reject(cache.error)
+      CACHE.delete(img_src)
+    }
+
+    const request = { cancelled: false, error: null, reject: null }
+    const cancelled = new Promise((_, reject) => { request.reject = reject })
+    const pending = { status: 1, epoch, request, candidate, promise: null }
+    pending.promise = Promise.race([load_source(img_src, timeout, epoch, request), cancelled]).then(
+      result => {
+        credentials_at_epoch(epoch)
+        if (request.cancelled) throw request.error
+        return remember(img_src, result)
+      },
+      error => {
+        if (CACHE.get(img_src) === pending) {
+          if (error && error.transient) CACHE.delete(img_src)
+          else CACHE.set(img_src, { status: 0, error, until: now() + FAIL_TTL_MS })
+        }
+        throw error
+      }
+    )
+    CACHE.set(img_src, pending)
+    return pending.promise
+  }
+
+  function schedule_trim(delay) {
+    if (trim_timer) return
+    trim_timer = setTimeout(() => {
+      trim_timer = null
+      trim_cache()
+    }, delay)
+  }
+
+  /** Object URLs the page still references: <img>/<source> src, <video> poster, inline style (background-image). */
+  function urls_in_use() {
+    const used = new Set()
+    if (typeof document === 'undefined' || !document.querySelectorAll) return used
+    query_all('img[src^="blob:"], source[src^="blob:"]').forEach(el => used.add(el.getAttribute('src')))
+    query_all('video[poster^="blob:"]').forEach(el => used.add(el.getAttribute('poster')))
+    query_all('[style*="blob:"]').forEach(el => {
+      ;(el.getAttribute('style').match(/blob:[^"')\s]+/g) || []).forEach(url => used.add(url))
+    })
+    return used
+  }
+
+  function revoke(url, img_src) {
+    URL.revokeObjectURL(url)
+    REVOKED.set(url, img_src)
+    if (REVOKED.size > REVOKED_MAX) REVOKED.delete(REVOKED.keys().next().value)
+  }
+
+  /** Over budget: drop least recently used images that are neither on the page nor just handed out. */
+  function trim_cache() {
+    if (cached_bytes <= config.cacheBytes) return
+    const used = urls_in_use()
+    const t = now()
+    let deferred = false
+    for (const [img_src, entry] of CACHE) {
+      if (cached_bytes <= config.cacheBytes) return
+      if (entry.status === 0 && entry.until <= t) CACHE.delete(img_src)
+      if (entry.status !== 2 || used.has(entry.url)) continue
+      if (entry.at > t - RECENT_MS) {
+        deferred = true
+        continue
+      }
+      CACHE.delete(img_src)
+      cached_bytes -= entry.size
+      if (entry.file) revoke(entry.url, img_src)
+    }
+    if (deferred && cached_bytes > config.cacheBytes) schedule_trim(RECENT_MS)
+  }
+
+  /** Resolve an object URL for one encrypted address, optionally backed by IndexedDB. */
+  function get_image_url(img_src, use_db, timeout, candidate = false) {
+    image_decryption_config()
+    const epoch = credential_epoch
+    const current_url = entry => {
+      credentials_at_epoch(epoch)
+      return entry.url
+    }
+    const cache = CACHE.get(img_src)
+    if (!use_db || (cache && cache.status !== 0)) return fetch_image(img_src, timeout, candidate).then(current_url)
+
+    return get_data_from_index_db(img_src)
+      .catch(() => null)
+      .then(data => {
+        credentials_at_epoch(epoch)
+        if (data && data.blob) return remember(img_src, { file: data.blob }).url
+        return fetch_image(img_src, timeout, candidate).then(entry => {
+          credentials_at_epoch(epoch)
+          if (entry.file) save_data_to_index_db(img_src, entry.file).catch(() => {})
+          return entry.url
+        })
+      })
+  }
+
+  function cancel_candidate(src, epoch, error) {
+    const pending = CACHE.get(src)
+    // An independent direct load may already own this URL with a longer deadline: only stop our wait.
+    if (!pending || pending.status !== 1 || pending.epoch !== epoch || !pending.candidate) return
+    const request = pending.request
+    if (request.cancelled) return
+    request.cancelled = true
+    request.error = error
+    // Stop waiting for this candidate, including its watchdog, without retiring a shared healthy worker.
+    const keys = []
+    crypto_map.forEach((entry, key) => { if (entry.request === request) keys.push(key) })
+    keys.forEach(key => settle(key).reject(error))
+    request.reject(error)
+  }
+
+  function candidate_cooling_down(src) {
+    const until = CANDIDATE_COOLDOWN.get(src)
+    if (!until) return false
+    if (until > now()) return true
+    CANDIDATE_COOLDOWN.delete(src)
+    return false
+  }
+
+  function delay_candidate(src) {
+    CANDIDATE_COOLDOWN.delete(src)
+    CANDIDATE_COOLDOWN.set(src, now() + CANDIDATE_RETRY_MS)
+    if (CANDIDATE_COOLDOWN.size > CANDIDATE_COOLDOWN_MAX) {
+      CANDIDATE_COOLDOWN.delete(CANDIDATE_COOLDOWN.keys().next().value)
+    }
+  }
+
+  /** A candidate must finish downloading, decrypting and decoding within the same display budget. */
+  function load_candidate(src, use_db, epoch) {
+    const timeout = Math.max(1, Number(config.candidateTimeout) || 3000)
+    return new Promise((resolve, reject) => {
+      let finished = false
+      let image = null
+      let timer
+      const finish = (error, url) => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        if (image) {
+          image.onload = image.onerror = null
+          if (error && image.removeAttribute) image.removeAttribute('src')
+        }
+        if (error) {
+          if (error.candidateTimeout) cancel_candidate(src, epoch, error)
+          reject(error)
+        } else {
+          CANDIDATE_COOLDOWN.delete(src)
+          resolve(url)
+        }
+      }
+      timer = setTimeout(() => {
+        const error = transient(new Error(`${src}: candidate timeout after ${timeout}ms`))
+        error.candidateTimeout = true
+        finish(error)
+      }, timeout)
+      Promise.resolve().then(() => get_image_url(src, use_db, timeout, true)).then(url => {
+        if (finished) return
+        credentials_at_epoch(epoch)
+        image = new Image()
+        image.onload = () => {
+          try {
+            credentials_at_epoch(epoch)
+            finish(image.naturalWidth > 0 ? null : new Error(`${url}: empty image`), url)
+          } catch (error) {
+            finish(error)
+          }
+        }
+        image.onerror = () => finish(new Error(`${url}: decode failed`))
+        image.src = url
+      }).catch(error => finish(error))
+    })
+  }
+
+  /**
+   * Try candidates in order; every candidate except the last must decode before it is accepted.
+   * A candidate with a fallback gets the short deadline; the last one ends the attempt (no loop back to WebP).
+   */
+  function load_candidates(candidates, use_db) {
+    let epoch
+    try {
+      image_decryption_config()
+      epoch = credential_epoch
+    } catch (error) {
+      return Promise.reject(error)
+    }
+    let index = 0
+    const next = last_error => {
+      try {
+        credentials_at_epoch(epoch)
+      } catch (error) {
+        return Promise.reject(error)
+      }
+      if (index >= candidates.length) return Promise.reject(last_error || new Error('[lazyload] empty image src'))
+      const src = candidates[index++]
+      const has_next = index < candidates.length
+      if (has_next && candidate_cooling_down(src)) return next(last_error)
+      const attempt = has_next ? load_candidate(src, use_db, epoch) :
+        get_image_url(src, use_db, config.requestTimeout).then(url => {
+          credentials_at_epoch(epoch)
+          return url
+        })
+      return attempt.catch(error => {
+        if (has_next && epoch === credential_epoch && error && error.transient) delay_candidate(src)
+        return next(error)
+      })
+    }
+    return next()
+  }
+
+  /* ---------------- DOM ---------------- */
+
+  // Element -> token of its latest decrypt run. A newer run (data-src swapped meanwhile) replaces the token,
+  // so a slower earlier result is dropped instead of overwriting the new image.
+  const PENDING_ELS = new WeakMap()
+  const FAIL_WATCHED = new WeakSet()
+  // Static <img> with retryFallback: the address to switch to on its first load error.
+  const STATIC_RETRY = new WeakMap()
+
+  function clear_src_attrs(el, type) {
+    el.removeAttribute(type)
+    el.removeAttribute(ATTR_FALLBACK)
+  }
+
+  /**
+   * A decrypted blob can still be a broken image (e.g. a 0-byte CDN file), and data-static images can 404:
+   * fall back to the placeholder. If the placeholder itself fails, src already equals it -> no loop.
+   */
+  function on_image_error(e) {
+    const el = e.currentTarget
+    const retry = STATIC_RETRY.get(el)
+    if (retry) {
+      STATIC_RETRY.delete(el)
+      el.setAttribute('src', retry)
+      return
+    }
+    const placeholder = el.getAttribute('_default_src') || config.defaultLoading
+    const current = el.getAttribute('src')
+    // Detached while over budget, revoked, then put back on the page: decrypt that address again (once).
+    const revoked_src = REVOKED.get(current)
+    if (revoked_src) {
+      REVOKED.delete(current)
+      get_image_url(revoked_src, false, config.requestTimeout).then(
+        url => el.getAttribute('src') === current && el.setAttribute('src', url),
+        () => placeholder && el.getAttribute('src') === current && el.setAttribute('src', placeholder)
+      )
+      return
+    }
+    if (placeholder && current !== placeholder) el.setAttribute('src', placeholder)
+  }
+
+  function notify_image_loaded(el) {
+    if (!document.dispatchEvent) return
+    const notify = () => document.dispatchEvent(new CustomEvent('dx:image-loaded', { detail: { element: el } }))
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(notify)
+    else notify()
+  }
+
+  function watch_fail(el) {
+    if (FAIL_WATCHED.has(el)) return
+    FAIL_WATCHED.add(el)
+    el.addEventListener('error', on_image_error)
+  }
+
+  function crypto_image(el) {
+    const type = el.getAttribute('_type') || ATTR_SRC
+    const target = el.getAttribute('_target')
+    const use_db = config.useIndexedDB && !!el.getAttribute('data-cache')
+    const default_src = el.getAttribute('_default_src') || config.defaultLoading
+
+    const token = {}
+    const source = el.getAttribute(type)
+    const fallback = type === ATTR_SRC ? el.getAttribute(ATTR_FALLBACK) : null
+    const owned = () => PENDING_ELS.get(el) === token
+    // 调用方也可能切换到直链或空封面，未再启动解密。源属性改变后，旧结果同样必须失效。
+    const current = () => owned() && (el.getAttribute('_type') || ATTR_SRC) === type &&
+      el.getAttribute(type) === source && el.getAttribute('_target') === target &&
+      (type !== ATTR_SRC || el.getAttribute(ATTR_FALLBACK) === fallback)
+    PENDING_ELS.set(el, token)
+    element_candidates(el, type)
+      .then(candidates => {
+        if (!current()) return
+        if (!candidates.length) throw new Error(`[lazyload] missing ${type} / ${ATTR_FALLBACK}`)
+        return load_candidates(candidates, use_db)
+      })
+      .then(url => {
+        if (!current()) return
+        if (target === 'style') {
+          el.style.backgroundImage = `url(${url})`
+        } else {
+          el.setAttribute('src', url)
+        }
+        clear_src_attrs(el, type)
+        notify_image_loaded(el)
+      })
+      .catch(err => {
+        console.warn(err && err.message)
+        // For bg elements we don't have a reliable default background image.
+        if (current() && target !== 'style' && default_src) el.setAttribute('src', default_src)
+      })
+      .finally(() => {
+        // 成功写图会移除源属性，清理只比较批次，不能误删后来新建的批次。
+        if (owned()) PENDING_ELS.delete(el)
+      })
+  }
+
+  /** Non-encrypted images: pick the address by WebP support and let the browser load it. */
+  function static_image(el) {
+    const type = el.getAttribute('_type') || ATTR_SRC
+    element_candidates(el, type).then(candidates => {
+      if (!candidates.length) return
+      if (candidates[1]) STATIC_RETRY.set(el, candidates[1])
+      el.setAttribute('src', candidates[0])
+      clear_src_attrs(el, type)
+      notify_image_loaded(el)
+    })
+  }
+
+  let image_observer = null
+  let static_image_observer = null
+  // Start download + decrypt a little before the image scrolls in, so it is ready when it appears.
+  const OBSERVER_MARGIN = '200px 0px'
+
+  function create_observer(handler) {
+    if (typeof IntersectionObserver === 'undefined') {
+      // Very old browsers: load immediately.
+      return { observe: handler, unobserve() {} }
+    }
+    return new IntersectionObserver(function (entries, observer) {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return
+        // Unobserve right away: decryption is async and the element may intersect again meanwhile.
+        observer.unobserve(entry.target)
+        handler(entry.target)
+      })
+    }, { rootMargin: OBSERVER_MARGIN })
+  }
+
+  function get_image_observer() {
+    image_observer =
+      image_observer ||
+      create_observer(el => {
+        if (!PENDING_ELS.has(el)) crypto_image(el)
+      })
+    return image_observer
+  }
+
+  function get_static_observer() {
+    static_image_observer = static_image_observer || create_observer(static_image)
+    return static_image_observer
+  }
+
+  function query_all(selector, scope) {
+    return Array.prototype.slice.call((scope || document).querySelectorAll(selector))
+  }
+
+  /** Called while the document is still parsing (e.g. from <head>): scan after DOMContentLoaded. */
+  function when_dom_ready(fn) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', fn, { once: true })
+    } else {
+      fn()
+    }
+  }
+
+  /**
+   * @param {string} [attr='data-src'] attribute holding the WebP address
+   * @param {ParentNode} [scope=document] limit scanning to a container (e.g. after async render)
+   */
+  function load_image(attr = ATTR_SRC, scope) {
+    when_dom_ready(() => {
+      if (attr === ATTR_SRC && !scope) eager_first_screen(attr)
+      scan_images(attr, scope)
+    })
+  }
+
+  /** Elements may be scanned more than once (repeated load_image calls), so the hook must be idempotent. */
+  function prepare_source(el, attr) {
+    if (typeof config.prepareSource !== 'function') return
+    try {
+      config.prepareSource(el, attr)
+    } catch (e) {
+      console.warn('[lazyload] prepareSource failed', e)
+    }
+  }
+
+  /**
+   * data-fallback-src pairs with data-src only. A custom attr scan (e.g. load_image('file')) must not
+   * claim queued data-src elements just because they carry a fallback.
+   */
+  function source_selector(base, attr) {
+    return attr === ATTR_SRC ? `${base}[${attr}], ${base}[${ATTR_FALLBACK}]` : `${base}[${attr}]`
+  }
+
+  function scan_images(attr, scope) {
+    query_all(source_selector('img', attr), scope).forEach(el => {
+      if (PENDING_ELS.has(el) || el.getAttribute('_eager_loaded')) return
+      prepare_source(el, attr)
+      el.setAttribute('_type', attr)
+      const placeholder = el.getAttribute('src') || config.defaultLoading
+      if (placeholder) {
+        el.setAttribute('_default_src', placeholder)
+        if (!el.getAttribute('src')) el.setAttribute('src', placeholder)
+      }
+      watch_fail(el)
+      if (el.getAttribute('data-static')) {
+        get_static_observer().observe(el)
+      } else {
+        get_image_observer().observe(el)
+      }
+    })
+  }
+
+  function load_bg_image(selector = '.bg-poster', attr = ATTR_SRC, scope) {
+    when_dom_ready(() => {
+      query_all(source_selector(selector, attr), scope).forEach(el => {
+        if (PENDING_ELS.has(el)) return
+        prepare_source(el, attr)
+        el.setAttribute('_type', attr)
+        el.setAttribute('_target', 'style')
+        get_image_observer().observe(el)
+      })
+    })
+  }
+
+  /** Element / jQuery object / NodeList / array / nothing (document) -> list of root nodes. */
+  function scope_roots(scope) {
+    if (!scope) return [document]
+    if (typeof scope.length === 'number' && !scope.nodeType) return Array.prototype.slice.call(scope)
+    return [scope]
+  }
+
+  function eager_elements(scope, attr) {
+    const selector = source_selector('img', attr)
+    const found = []
+    scope_roots(scope).forEach(root => {
+      if (root && root.matches && root.matches(selector)) found.push(root)
+      if (root && root.querySelectorAll) found.push.apply(found, query_all(selector, root))
+    })
+    return found
+  }
+
+  // 首屏最多立即启动八张可见图片，其余继续按 observer 懒加载。
+  function eager_first_screen(attr) {
+    const scan = () => {
+      const height = window.innerHeight || 0
+      if (!height) return
+      const picked = query_all(`img[${attr}]`).filter(el => {
+        if (el.getAttribute('_eager_loaded') || PENDING_ELS.has(el)) return false
+        const rect = el.getBoundingClientRect()
+        return rect.height > 0 && rect.top < height * 1.2
+      }).slice(0, 8)
+      if (picked.length) load_image_eager_els(picked, attr)
+    }
+    try {
+      scan()
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { try { scan() } catch (_) {} })
+    } catch (_) {}
+  }
+
+  function load_image_eager_els(els, attr = ATTR_SRC) {
+    if (!els) return
+    const list = typeof els.length === 'number' ? Array.prototype.slice.call(els) : [els]
+    list.forEach(el => {
+      if (el && el.tagName === 'IMG') load_image_eager(el, attr)
+    })
+  }
+
+  /**
+   * Decrypt now, without waiting for the element to intersect the viewport: images inside a nested scroll
+   * container (e.g. a post body with overflow:auto) never intersect, and swipe slides need their cover before
+   * they slide in. `_eager_loaded` marks handled elements; callers remove it after swapping data-src to reload.
+   * @param {ParentNode|Element[]|{length: number}} [scope=document] container(s), jQuery objects included
+   * @param {string} [attr='data-src']
+   */
+  function load_image_eager(scope, attr = ATTR_SRC) {
+    when_dom_ready(() => {
+      eager_elements(scope, attr).forEach(el => {
+        if (el.getAttribute('_eager_loaded')) return
+        el.setAttribute('_eager_loaded', '1')
+        prepare_source(el, attr)
+        el.setAttribute('_type', attr)
+        const placeholder = el.getAttribute('src') || config.defaultLoading
+        if (placeholder) {
+          if (!el.getAttribute('_default_src')) el.setAttribute('_default_src', placeholder)
+          if (!el.getAttribute('src')) el.setAttribute('src', placeholder)
+        }
+        watch_fail(el)
+        if (image_observer) image_observer.unobserve(el)
+        if (static_image_observer) static_image_observer.unobserve(el)
+        if (el.getAttribute('data-static')) {
+          static_image(el)
+        } else {
+          crypto_image(el)
+        }
+      })
+    })
+  }
+
+  /**
+   * Manually decrypt an image, same selection rules as <img>.
+   * - With `fallback_src`: WebP supported -> `img_src`, otherwise -> `fallback_src`.
+   * - Without: `webpUrl(img_src)` when configured, otherwise `img_src` as is.
+   * @returns {Promise<string>} object URL
+   */
+  function decrypto_image(img_src, fallback_src, priority) {
+    return resolve_candidates(img_src || '', fallback_src || '', null).then(candidates => {
+      if (!candidates.length) throw new Error('[lazyload] empty image src')
+      if (priority) candidates.forEach(src => REQUEST_PRIORITIES.set(src, priority))
+      return load_candidates(candidates, false)
+    })
+  }
+
+  return {
+    configure,
+    detect_webp,
+    load_image,
+    load_image_eager,
+    load_image_eager_els,
+    load_bg_image,
+    decrypto_image
+  }
+})
